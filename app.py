@@ -6,6 +6,7 @@ import os
 from datetime import datetime
 from urllib.parse import urlencode
 from pathlib import Path
+import plotly.graph_objects as go
 
 # Cache directory
 CACHE_DIR = Path("cache")
@@ -297,6 +298,75 @@ def format_duration(seconds: int) -> str:
     if hours > 0:
         return f"{hours}:{minutes:02d}:{secs:02d}"
     return f"{minutes}:{secs:02d}"
+
+
+def calculate_max_speed_over_window(velocity_data: list, time_data: list, window_seconds: int = 20) -> float | None:
+    """
+    Calculate the maximum average speed over a rolling window.
+
+    Args:
+        velocity_data: List of velocity values (m/s)
+        time_data: List of time values (seconds from start)
+        window_seconds: Window size in seconds (default 20)
+
+    Returns:
+        Maximum average speed in m/s over the window, or None if insufficient data
+    """
+    if not velocity_data or not time_data or len(velocity_data) != len(time_data):
+        return None
+
+    if len(velocity_data) < 2:
+        return None
+
+    max_avg_speed = 0.0
+
+    # Sliding window approach
+    for i in range(len(time_data)):
+        window_start_time = time_data[i]
+        window_end_time = window_start_time + window_seconds
+
+        # Find all points within the window
+        window_velocities = []
+        window_times = []
+        for j in range(i, len(time_data)):
+            if time_data[j] <= window_end_time:
+                window_velocities.append(velocity_data[j])
+                window_times.append(time_data[j])
+            else:
+                break
+
+        # Need at least 2 points and window should cover close to the target duration
+        if len(window_velocities) >= 2:
+            actual_duration = window_times[-1] - window_times[0]
+            if actual_duration >= window_seconds * 0.8:  # Allow 80% of window
+                # Calculate time-weighted average speed
+                total_distance = 0
+                for k in range(1, len(window_velocities)):
+                    dt = window_times[k] - window_times[k-1]
+                    avg_vel = (window_velocities[k] + window_velocities[k-1]) / 2
+                    total_distance += avg_vel * dt
+
+                if actual_duration > 0:
+                    avg_speed = total_distance / actual_duration
+                    max_avg_speed = max(max_avg_speed, avg_speed)
+
+    return max_avg_speed if max_avg_speed > 0 else None
+
+
+def mps_to_pace_min_km(mps: float) -> float | None:
+    """Convert meters per second to pace (minutes per kilometer)."""
+    if mps <= 0:
+        return None
+    return (1000 / mps) / 60
+
+
+def format_pace_min_km(pace: float) -> str:
+    """Format pace as M:SS/km."""
+    if pace is None:
+        return "N/A"
+    minutes = int(pace)
+    seconds = int((pace - minutes) * 60)
+    return f"{minutes}:{seconds:02d}"
 
 
 def meters_to_miles(meters: float) -> float:
@@ -629,6 +699,142 @@ else:
                             f"{hours:.1f}h",
                             f"{percentage:.1f}%"
                         )
+
+    # Peak Speed Analysis Section
+    st.divider()
+    st.subheader("Peak Speed Analysis")
+
+    if "filtered_activities" not in st.session_state or not st.session_state.filtered_activities:
+        st.info("Load activities above first to analyze peak speeds.")
+    else:
+        window_seconds = st.number_input("Speed window (seconds)", min_value=5, max_value=120, value=20, step=5)
+
+        if st.button("Analyze Peak Speeds"):
+            with st.spinner("Fetching activity speed data... This may take a moment."):
+                peak_speeds_data = []
+                progress_bar = st.progress(0)
+                activities = st.session_state.filtered_activities
+
+                for idx, activity in enumerate(activities):
+                    progress_bar.progress((idx + 1) / len(activities))
+
+                    activity_id = activity["id"]
+                    streams = get_activity_streams(
+                        st.session_state.access_token,
+                        activity_id,
+                        "velocity_smooth,time",
+                        use_cache
+                    )
+
+                    if streams and "velocity_smooth" in streams and "time" in streams:
+                        velocity_data = streams["velocity_smooth"].get("data", [])
+                        time_data = streams["time"].get("data", [])
+
+                        max_speed = calculate_max_speed_over_window(velocity_data, time_data, window_seconds)
+
+                        if max_speed and max_speed > 0:
+                            activity_date = activity.get("_parsed_date") or datetime.fromisoformat(
+                                activity["start_date_local"].replace("Z", "")
+                            )
+
+                            peak_speeds_data.append({
+                                "date": activity_date,
+                                "max_speed_mps": max_speed,
+                                "name": activity.get("name", ""),
+                                "activity_id": activity_id
+                            })
+
+                progress_bar.empty()
+
+                if peak_speeds_data:
+                    st.session_state.peak_speeds_data = peak_speeds_data
+                    st.session_state.peak_speed_window = window_seconds
+                    st.success(f"Analyzed {len(peak_speeds_data)} activities with speed data!")
+                else:
+                    st.warning("No activities found with speed data.")
+
+        # Display peak speeds by week if available
+        if "peak_speeds_data" in st.session_state and st.session_state.peak_speeds_data:
+            peak_data = st.session_state.peak_speeds_data
+            window_used = st.session_state.get("peak_speed_window", 20)
+
+            # Group by week, find fastest pace (lowest min/km) per week
+            weekly_peaks = {}
+            for entry in peak_data:
+                week_start = get_week_start(entry["date"]).strftime("%Y-%m-%d")
+                pace = mps_to_pace_min_km(entry["max_speed_mps"])
+
+                if pace is None:
+                    continue
+
+                # Fastest = lowest pace value
+                if week_start not in weekly_peaks or pace < weekly_peaks[week_start]["pace"]:
+                    weekly_peaks[week_start] = {
+                        "pace": pace,
+                        "activity_name": entry["name"],
+                        "date": entry["date"].strftime("%Y-%m-%d")
+                    }
+
+            # Convert to DataFrame
+            weekly_peak_df = pd.DataFrame.from_dict(weekly_peaks, orient="index")
+            weekly_peak_df.index.name = "Week Starting"
+            weekly_peak_df = weekly_peak_df.sort_index(ascending=False)
+
+            st.markdown(f"### Fastest {window_used}s Pace by Week")
+
+            # Chart with Plotly for proper formatting
+            chart_df = weekly_peak_df[["pace"]].sort_index(ascending=True)
+
+            # Create formatted labels for hover and y-axis
+            weeks = chart_df.index.tolist()
+            paces = chart_df["pace"].tolist()
+            pace_labels = [format_pace_min_km(p) for p in paces]
+
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(
+                x=weeks,
+                y=paces,
+                mode='lines+markers',
+                name='Pace',
+                line=dict(color='#1f77b4', width=2),
+                marker=dict(size=8),
+                customdata=pace_labels,
+                hovertemplate='Week: %{x}<br>Pace: %{customdata}/km<extra></extra>'
+            ))
+
+            # Generate y-axis tick values and labels
+            if paces:
+                min_pace = min(paces)
+                max_pace = max(paces)
+                # Round to nearest 0.5 min for tick range
+                tick_min = int(min_pace * 2) / 2
+                tick_max = (int(max_pace * 2) + 1) / 2
+                tick_vals = []
+                tick_text = []
+                p = tick_min
+                while p <= tick_max + 0.25:
+                    tick_vals.append(p)
+                    tick_text.append(format_pace_min_km(p))
+                    p += 0.5
+
+            fig.update_layout(
+                xaxis_title="Week",
+                yaxis_title="Pace (min/km)",
+                yaxis=dict(
+                    tickvals=tick_vals,
+                    ticktext=tick_text
+                ),
+                hovermode="x unified"
+            )
+
+            st.plotly_chart(fig, use_container_width=True)
+            st.caption("Lower values = faster pace")
+
+            # Table with formatted pace
+            display_df = weekly_peak_df.copy()
+            display_df["pace"] = display_df["pace"].apply(lambda p: format_pace_min_km(p) + "/km")
+            display_df.columns = ["Pace", "Activity", "Date"]
+            st.dataframe(display_df, use_container_width=True)
 
     # Logout button
     st.sidebar.divider()
