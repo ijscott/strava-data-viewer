@@ -378,11 +378,38 @@ else:
             st.session_state.activities = activities
 
         if activities and isinstance(activities, list):
+            # Parse dates for all activities
+            for act in activities:
+                act["_parsed_date"] = datetime.fromisoformat(act["start_date_local"].replace("Z", ""))
+
+            # Get date range from activities
+            all_dates = [act["_parsed_date"].date() for act in activities]
+            min_date = min(all_dates)
+            max_date = max(all_dates)
+
+            # Date range slider
+            date_range = st.slider(
+                "Date range",
+                min_value=min_date,
+                max_value=max_date,
+                value=(min_date, max_date),
+                format="YYYY-MM-DD"
+            )
+
+            # Filter activities by date range
+            filtered_activities = [
+                act for act in activities
+                if date_range[0] <= act["_parsed_date"].date() <= date_range[1]
+            ]
+
+            # Store filtered activities for HR zone analysis
+            st.session_state.filtered_activities = filtered_activities
+
             # Create a dataframe for display
             activity_data = []
-            for act in activities:
+            for act in filtered_activities:
                 activity_data.append({
-                    "Date": datetime.fromisoformat(act["start_date_local"].replace("Z", "")).strftime("%Y-%m-%d %H:%M"),
+                    "Date": act["_parsed_date"].strftime("%Y-%m-%d %H:%M"),
                     "Name": act.get("name", ""),
                     "Type": act.get("sport_type", act.get("type", "")),
                     "Distance (mi)": round(meters_to_miles(act.get("distance", 0)), 2),
@@ -399,11 +426,11 @@ else:
             st.subheader("Summary")
             col1, col2, col3, col4 = st.columns(4)
 
-            total_distance = sum(meters_to_miles(a.get("distance", 0)) for a in activities)
-            total_time = sum(a.get("moving_time", 0) for a in activities)
-            total_elevation = sum(meters_to_feet(a.get("total_elevation_gain", 0)) for a in activities)
+            total_distance = sum(meters_to_miles(a.get("distance", 0)) for a in filtered_activities)
+            total_time = sum(a.get("moving_time", 0) for a in filtered_activities)
+            total_elevation = sum(meters_to_feet(a.get("total_elevation_gain", 0)) for a in filtered_activities)
 
-            col1.metric("Total Activities", len(activities))
+            col1.metric("Total Activities", len(filtered_activities))
             col2.metric("Total Distance", f"{total_distance:.1f} mi")
             col3.metric("Total Time", format_duration(total_time))
             col4.metric("Total Elevation", f"{total_elevation:,.0f} ft")
@@ -494,7 +521,7 @@ else:
             if "activities_zone_data" in st.session_state:
                 del st.session_state.activities_zone_data
 
-    if "activities" not in st.session_state or not st.session_state.activities:
+    if "filtered_activities" not in st.session_state or not st.session_state.filtered_activities:
         st.info("Load activities above first to analyze HR zones.")
     else:
         if st.button("Analyze HR Zones"):
@@ -502,10 +529,10 @@ else:
                 # Use custom HR zones
                 hr_zones = st.session_state.custom_hr_zones
 
-                # Fetch HR streams for each activity
+                # Fetch HR streams for each activity (using filtered activities)
                 activities_zone_data = []
                 progress_bar = st.progress(0)
-                activities = st.session_state.activities
+                activities = st.session_state.filtered_activities
 
                 for idx, activity in enumerate(activities):
                     progress_bar.progress((idx + 1) / len(activities))
