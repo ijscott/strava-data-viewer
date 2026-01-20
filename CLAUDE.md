@@ -33,12 +33,10 @@ This is a single-file Streamlit application (`app.py`) with the following struct
 **Analytics**:
 - `calculate_time_in_zones()` - Analyzes heart rate data against zone boundaries
 - `aggregate_weekly_zone_data()` - Groups zone times by week for trend analysis
-- `calculate_pace_in_zones()` - Extracts pace data (min/km) for each HR zone from velocity streams
-- `aggregate_weekly_pace_data()` - Aggregates pace statistics (mean, std, min, max) per zone per week
 
 **UI Sections**:
 1. Sidebar: API credentials, cache controls, logout
-2. Main: OAuth flow, athlete profile, activities table, summary stats, HR zone configuration, weekly zone charts, pace-by-zone analysis chart
+2. Main: OAuth flow, athlete profile, activities table, summary stats, HR zone configuration, weekly zone charts
 
 ## Key Dependencies
 
@@ -46,7 +44,6 @@ This is a single-file Streamlit application (`app.py`) with the following struct
 - **stravalib** - Strava API client (though direct requests are used for most calls)
 - **pandas** - Data manipulation for weekly aggregations
 - **requests** - HTTP calls to Strava API
-- **plotly** - Interactive charts for pace-by-zone visualization
 
 ## Strava API Setup
 
@@ -55,3 +52,7 @@ This is a single-file Streamlit application (`app.py`) with the following struct
 3. Use Client ID and Client Secret in the application sidebar
 
 Redirect URI is hardcoded to `http://localhost:8501`.
+
+## Git
+
+The `cache/` directory and `__pycache__/` are gitignored. Cache contains user-specific Strava API responses.

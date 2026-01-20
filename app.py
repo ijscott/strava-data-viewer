@@ -1,13 +1,11 @@
 import streamlit as st
 import requests
 import pandas as pd
-import numpy as np
 import json
 import os
 from datetime import datetime
 from urllib.parse import urlencode
 from pathlib import Path
-import plotly.graph_objects as go
 
 # Cache directory
 CACHE_DIR = Path("cache")
@@ -154,19 +152,12 @@ def get_athlete_zones(access_token: str) -> dict:
     return response.json()
 
 
-def get_activity_streams(access_token: str, activity_id: int, keys: str = "heartrate,time,velocity_smooth", use_cache: bool = True) -> dict:
+def get_activity_streams(access_token: str, activity_id: int, keys: str = "heartrate,time", use_cache: bool = True) -> dict:
     """Get detailed streams for an activity with optional caching."""
     if use_cache:
         cached = load_from_cache("stream", str(activity_id))
         if cached:
-            # Check if cached data has all requested keys (for backwards compatibility)
-            requested_keys = set(keys.split(","))
-            cached_keys = set(cached.keys())
-            if not requested_keys.issubset(cached_keys):
-                # Need to re-fetch with new keys
-                pass
-            else:
-                return cached
+            return cached
 
     response = requests.get(
         f"https://www.strava.com/api/v3/activities/{activity_id}/streams",
@@ -248,111 +239,6 @@ def aggregate_weekly_zone_data(activities_zone_data: list) -> pd.DataFrame:
     df = df.sort_index(ascending=False)
 
     return df
-
-
-def calculate_pace_in_zones(hr_data: list, time_data: list, velocity_data: list, zones: list) -> dict:
-    """
-    Calculate pace statistics for each HR zone.
-
-    Args:
-        hr_data: List of heart rate values
-        time_data: List of time values (seconds from start)
-        velocity_data: List of velocity values (m/s)
-        zones: List of zone dicts with 'min' and 'max' keys
-
-    Returns:
-        Dict with zone index as key and list of pace values (min/km) as value
-    """
-    zone_paces = {i: [] for i in range(len(zones))}
-
-    if not hr_data or not time_data or not velocity_data:
-        return zone_paces
-    if len(hr_data) != len(time_data) or len(hr_data) != len(velocity_data):
-        return zone_paces
-
-    for i in range(len(hr_data)):
-        hr = hr_data[i]
-        velocity = velocity_data[i]
-
-        # Skip zero or very low velocity (standing still)
-        if velocity < 0.5:
-            continue
-
-        # Convert velocity (m/s) to pace (min/km)
-        pace_min_per_km = (1000 / velocity) / 60
-
-        # Skip unrealistic paces (faster than 2:00/km or slower than 15:00/km)
-        if pace_min_per_km < 2.0 or pace_min_per_km > 15.0:
-            continue
-
-        # Find which zone this HR falls into
-        for zone_idx, zone in enumerate(zones):
-            zone_min = zone.get("min", 0)
-            zone_max = zone.get("max", 999)
-            if zone_min <= hr < zone_max:
-                zone_paces[zone_idx].append(pace_min_per_km)
-                break
-
-    return zone_paces
-
-
-def aggregate_weekly_pace_data(activities_pace_data: list) -> pd.DataFrame:
-    """
-    Aggregate pace data by week, calculating mean and std for each zone.
-
-    Args:
-        activities_pace_data: List of dicts with 'date' and 'zone_paces' keys
-
-    Returns:
-        DataFrame with weekly aggregated pace statistics per zone
-    """
-    if not activities_pace_data:
-        return pd.DataFrame()
-
-    # Group by week
-    weekly_data = {}
-    for activity in activities_pace_data:
-        week_start = get_week_start(activity["date"]).strftime("%Y-%m-%d")
-        if week_start not in weekly_data:
-            weekly_data[week_start] = {i: [] for i in range(5)}
-
-        for zone_idx, paces in activity["zone_paces"].items():
-            if isinstance(zone_idx, str):
-                zone_idx = int(zone_idx)
-            weekly_data[week_start][zone_idx].extend(paces)
-
-    # Calculate statistics per week per zone
-    result_data = []
-    for week, zone_paces in weekly_data.items():
-        row = {"Week": week}
-        for zone_idx in range(5):
-            paces = zone_paces.get(zone_idx, [])
-            if paces:
-                row[f"Zone {zone_idx + 1} Mean"] = np.mean(paces)
-                row[f"Zone {zone_idx + 1} Std"] = np.std(paces)
-                row[f"Zone {zone_idx + 1} Min"] = np.min(paces)
-                row[f"Zone {zone_idx + 1} Max"] = np.max(paces)
-                row[f"Zone {zone_idx + 1} Count"] = len(paces)
-            else:
-                row[f"Zone {zone_idx + 1} Mean"] = None
-                row[f"Zone {zone_idx + 1} Std"] = None
-                row[f"Zone {zone_idx + 1} Min"] = None
-                row[f"Zone {zone_idx + 1} Max"] = None
-                row[f"Zone {zone_idx + 1} Count"] = 0
-        result_data.append(row)
-
-    df = pd.DataFrame(result_data)
-    df = df.sort_values("Week", ascending=True)
-    return df
-
-
-def format_pace(pace_min_per_km: float) -> str:
-    """Format pace as M:SS/km."""
-    if pace_min_per_km is None or pd.isna(pace_min_per_km):
-        return "N/A"
-    minutes = int(pace_min_per_km)
-    seconds = int((pace_min_per_km - minutes) * 60)
-    return f"{minutes}:{seconds:02d}"
 
 
 def format_duration(seconds: int) -> str:
@@ -565,7 +451,6 @@ else:
 
                 # Fetch HR streams for each activity
                 activities_zone_data = []
-                activities_pace_data = []
                 progress_bar = st.progress(0)
                 activities = st.session_state.activities
 
@@ -580,14 +465,13 @@ else:
                     streams = get_activity_streams(
                         st.session_state.access_token,
                         activity_id,
-                        "heartrate,time,velocity_smooth",
+                        "heartrate,time",
                         use_cache
                     )
 
                     if streams and "heartrate" in streams and "time" in streams:
                         hr_data = streams["heartrate"].get("data", [])
                         time_data = streams["time"].get("data", [])
-                        velocity_data = streams.get("velocity_smooth", {}).get("data", [])
 
                         zone_times = calculate_time_in_zones(hr_data, time_data, hr_zones)
 
@@ -601,20 +485,10 @@ else:
                             "name": activity.get("name", "")
                         })
 
-                        # Calculate pace data if velocity is available
-                        if velocity_data:
-                            zone_paces = calculate_pace_in_zones(hr_data, time_data, velocity_data, hr_zones)
-                            activities_pace_data.append({
-                                "date": activity_date,
-                                "zone_paces": zone_paces,
-                                "name": activity.get("name", "")
-                            })
-
                 progress_bar.empty()
 
                 if activities_zone_data:
                     st.session_state.activities_zone_data = activities_zone_data
-                    st.session_state.activities_pace_data = activities_pace_data
                     st.success(f"Analyzed {len(activities_zone_data)} activities with HR data!")
                 else:
                     st.warning("No activities found with HR data.")
@@ -675,108 +549,6 @@ else:
                             f"{hours:.1f}h",
                             f"{percentage:.1f}%"
                         )
-
-        # Pace by HR Zone Analysis
-        if "activities_pace_data" in st.session_state and st.session_state.activities_pace_data:
-            st.divider()
-            st.subheader("Pace by HR Zone (Weekly)")
-
-            weekly_pace_df = aggregate_weekly_pace_data(st.session_state.activities_pace_data)
-
-            if not weekly_pace_df.empty:
-                # Create plotly figure with mean ± std for each zone
-                fig = go.Figure()
-
-                zone_colors_hex = ["#2ecc71", "#3498db", "#f1c40f", "#e67e22", "#e74c3c"]
-                zone_colors_rgba = [
-                    "rgba(46, 204, 113, 0.2)",
-                    "rgba(52, 152, 219, 0.2)",
-                    "rgba(241, 196, 15, 0.2)",
-                    "rgba(230, 126, 34, 0.2)",
-                    "rgba(231, 76, 60, 0.2)"
-                ]
-                zone_names = ["Zone 1", "Zone 2", "Zone 3", "Zone 4", "Zone 5"]
-
-                for zone_idx in range(5):
-                    zone_name = zone_names[zone_idx]
-                    mean_col = f"Zone {zone_idx + 1} Mean"
-                    std_col = f"Zone {zone_idx + 1} Std"
-
-                    if mean_col not in weekly_pace_df.columns:
-                        continue
-
-                    # Filter out weeks with no data for this zone
-                    zone_data = weekly_pace_df[weekly_pace_df[mean_col].notna()].copy()
-
-                    if zone_data.empty:
-                        continue
-
-                    weeks = zone_data["Week"].tolist()
-                    means = zone_data[mean_col].tolist()
-                    stds = zone_data[std_col].fillna(0).tolist()
-
-                    # Calculate upper and lower bounds (mean ± std)
-                    upper = [m + s for m, s in zip(means, stds)]
-                    lower = [m - s for m, s in zip(means, stds)]
-
-                    # Add shaded region for std
-                    fig.add_trace(go.Scatter(
-                        x=weeks + weeks[::-1],
-                        y=upper + lower[::-1],
-                        fill='toself',
-                        fillcolor=zone_colors_rgba[zone_idx],
-                        line=dict(color='rgba(255,255,255,0)'),
-                        showlegend=False,
-                        name=f'{zone_name} range',
-                        hoverinfo='skip'
-                    ))
-
-                    # Add mean line
-                    fig.add_trace(go.Scatter(
-                        x=weeks,
-                        y=means,
-                        mode='lines+markers',
-                        name=zone_name,
-                        line=dict(color=zone_colors_hex[zone_idx], width=2),
-                        marker=dict(size=8),
-                        hovertemplate=f'{zone_name}<br>Week: %{{x}}<br>Pace: %{{y:.2f}} min/km<extra></extra>'
-                    ))
-
-                # Invert y-axis (lower pace = faster)
-                fig.update_layout(
-                    title="Average Pace per HR Zone (with ±1 std range)",
-                    xaxis_title="Week",
-                    yaxis_title="Pace (min/km)",
-                    yaxis=dict(autorange="reversed"),
-                    hovermode="x unified",
-                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
-                )
-
-                st.plotly_chart(fig, use_container_width=True)
-
-                # Summary table with formatted paces
-                st.markdown("### Weekly Pace Summary by Zone")
-                summary_data = []
-                for _, row in weekly_pace_df.iterrows():
-                    summary_row = {"Week": row["Week"]}
-                    for zone_idx in range(5):
-                        mean_val = row.get(f"Zone {zone_idx + 1} Mean")
-                        std_val = row.get(f"Zone {zone_idx + 1} Std")
-                        if pd.notna(mean_val):
-                            pace_str = format_pace(mean_val)
-                            if pd.notna(std_val) and std_val > 0:
-                                std_seconds = int(std_val * 60)
-                                pace_str += f" ±{std_seconds}s"
-                            summary_row[f"Zone {zone_idx + 1}"] = pace_str
-                        else:
-                            summary_row[f"Zone {zone_idx + 1}"] = "—"
-                    summary_data.append(summary_row)
-
-                summary_df = pd.DataFrame(summary_data)
-                summary_df = summary_df.sort_values("Week", ascending=False)
-                st.dataframe(summary_df, use_container_width=True, hide_index=True)
-            else:
-                st.info("No pace data available. Make sure activities have GPS data.")
 
     # Logout button
     st.sidebar.divider()
