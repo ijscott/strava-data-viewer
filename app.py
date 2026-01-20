@@ -85,6 +85,8 @@ def get_default_hr_zones() -> list:
         {"min": 181, "max": 999},
     ]
 
+
+
 # Page config
 st.set_page_config(page_title="Strava Data Viewer", page_icon="🏃", layout="wide")
 
@@ -96,10 +98,20 @@ if "access_token" not in st.session_state:
 if "athlete" not in st.session_state:
     st.session_state.athlete = None
 
-# Sidebar for credentials
-st.sidebar.header("Strava API Credentials")
-client_id = st.sidebar.text_input("Client ID", type="default")
-client_secret = st.sidebar.text_input("Client Secret", type="password")
+# Load credentials from environment variables first
+env_client_id = os.environ.get("STRAVA_CLIENT_ID", "")
+env_client_secret = os.environ.get("STRAVA_CLIENT_SECRET", "")
+
+# If env vars are set, use them directly; otherwise show sidebar inputs
+if env_client_id and env_client_secret:
+    client_id = env_client_id
+    client_secret = env_client_secret
+else:
+    st.sidebar.header("Strava API Credentials")
+    client_id = st.sidebar.text_input("Client ID", type="default")
+    client_secret = st.sidebar.text_input("Client Secret", type="password")
+    if not client_id or not client_secret:
+        st.sidebar.caption("Or set STRAVA_CLIENT_ID and STRAVA_CLIENT_SECRET environment variables")
 
 # Cache settings
 st.sidebar.divider()
