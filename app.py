@@ -44,10 +44,46 @@ def save_to_cache(data: dict | list, cache_type: str, identifier: str = ""):
 def clear_cache():
     """Clear all cached data."""
     for file in CACHE_DIR.glob("*.json"):
+        # Don't clear user settings like HR zones
+        if file.name == "hr_zones.json":
+            continue
         try:
             file.unlink()
         except IOError:
             pass
+
+
+def load_hr_zones() -> list | None:
+    """Load saved HR zones from local file."""
+    zones_path = CACHE_DIR / "hr_zones.json"
+    if zones_path.exists():
+        try:
+            with open(zones_path, "r") as f:
+                return json.load(f)
+        except (json.JSONDecodeError, IOError):
+            return None
+    return None
+
+
+def save_hr_zones(zones: list):
+    """Save HR zones to local file."""
+    zones_path = CACHE_DIR / "hr_zones.json"
+    try:
+        with open(zones_path, "w") as f:
+            json.dump(zones, f)
+    except IOError:
+        pass
+
+
+def get_default_hr_zones() -> list:
+    """Get default HR zone configuration."""
+    return [
+        {"min": 0, "max": 120},
+        {"min": 121, "max": 140},
+        {"min": 141, "max": 160},
+        {"min": 161, "max": 180},
+        {"min": 181, "max": 999},
+    ]
 
 # Page config
 st.set_page_config(page_title="Strava Data Viewer", page_icon="🏃", layout="wide")
@@ -369,24 +405,24 @@ else:
 
     # Custom HR Zone Editor
     with st.expander("Configure HR Zones", expanded=False):
-        st.markdown("Customize your heart rate zones below, or load from Strava.")
+        st.markdown("Customize your heart rate zones below. Adjust the upper limit of each zone - the next zone's lower limit will auto-adjust.")
 
         # Initialize custom zones in session state if not present
         if "custom_hr_zones" not in st.session_state:
-            st.session_state.custom_hr_zones = [
-                {"min": 0, "max": 120},
-                {"min": 120, "max": 140},
-                {"min": 140, "max": 160},
-                {"min": 160, "max": 180},
-                {"min": 180, "max": 999},
-            ]
+            saved_zones = load_hr_zones()
+            st.session_state.custom_hr_zones = saved_zones if saved_zones else get_default_hr_zones()
 
         col_load, col_reset = st.columns(2)
         with col_load:
             if st.button("Load Zones from Strava"):
                 zones_data = get_athlete_zones(st.session_state.access_token)
                 if "heart_rate" in zones_data:
-                    st.session_state.custom_hr_zones = zones_data["heart_rate"].get("zones", [])
+                    strava_zones = zones_data["heart_rate"].get("zones", [])
+                    # Ensure zones are contiguous (min of next = max of prev + 1)
+                    for i in range(1, len(strava_zones)):
+                        strava_zones[i]["min"] = strava_zones[i-1]["max"] + 1
+                    st.session_state.custom_hr_zones = strava_zones
+                    save_hr_zones(strava_zones)
                     st.success("Loaded zones from Strava!")
                     st.rerun()
                 else:
@@ -394,49 +430,54 @@ else:
 
         with col_reset:
             if st.button("Reset to Defaults"):
-                st.session_state.custom_hr_zones = [
-                    {"min": 0, "max": 120},
-                    {"min": 120, "max": 140},
-                    {"min": 140, "max": 160},
-                    {"min": 160, "max": 180},
-                    {"min": 180, "max": 999},
-                ]
+                default_zones = get_default_hr_zones()
+                st.session_state.custom_hr_zones = default_zones
+                save_hr_zones(default_zones)
                 st.rerun()
 
         st.markdown("---")
-        st.markdown("**Zone Boundaries (bpm)**")
 
-        # Zone editors
+        # Zone editors - only edit the upper boundary, lower auto-adjusts
         zones = st.session_state.custom_hr_zones
         new_zones = []
 
         for i in range(5):
-            cols = st.columns([1, 2, 2])
+            # Min is fixed: Zone 1 starts at 0, others start at previous max + 1
+            if i == 0:
+                min_val = 0
+            else:
+                min_val = new_zones[i-1]["max"] + 1
+
+            cols = st.columns([1, 1, 1, 2])
             with cols[0]:
                 st.markdown(f"**Zone {i+1}**")
             with cols[1]:
-                min_val = st.number_input(
-                    f"Min {i+1}",
-                    min_value=0,
-                    max_value=250,
-                    value=zones[i].get("min", 0) if i < len(zones) else 0,
-                    key=f"zone_{i}_min",
-                    label_visibility="collapsed"
-                )
+                st.markdown(f"`{min_val}` bpm")
             with cols[2]:
-                max_val = st.number_input(
-                    f"Max {i+1}",
-                    min_value=0,
-                    max_value=999,
-                    value=zones[i].get("max", 999) if i < len(zones) else 999,
-                    key=f"zone_{i}_max",
-                    label_visibility="collapsed"
-                )
+                st.markdown("to")
+            with cols[3]:
+                if i == 4:
+                    # Zone 5 max is always 999 (no upper limit)
+                    max_val = 999
+                    st.markdown("`∞`")
+                else:
+                    # Editable max for zones 1-4
+                    current_max = zones[i].get("max", 120 + i * 20) if i < len(zones) else 120 + i * 20
+                    max_val = st.number_input(
+                        f"Max {i+1}",
+                        min_value=min_val + 1,
+                        max_value=250,
+                        value=current_max,
+                        key=f"zone_{i}_max",
+                        label_visibility="collapsed"
+                    )
+
             new_zones.append({"min": min_val, "max": max_val})
 
         # Update zones if changed
         if new_zones != st.session_state.custom_hr_zones:
             st.session_state.custom_hr_zones = new_zones
+            save_hr_zones(new_zones)
             # Clear cached zone data since zones changed
             if "activities_zone_data" in st.session_state:
                 del st.session_state.activities_zone_data
