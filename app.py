@@ -130,6 +130,10 @@ if st.sidebar.button("Clear Cache"):
         del st.session_state.activities
     if "activities_zone_data" in st.session_state:
         del st.session_state.activities_zone_data
+    if "streams_prefetched" in st.session_state:
+        del st.session_state.streams_prefetched
+    if "peak_speeds_data" in st.session_state:
+        del st.session_state.peak_speeds_data
     st.rerun()
 
 # Get the current URL for the redirect
@@ -172,8 +176,6 @@ def get_athlete(access_token: str) -> dict:
 
 def get_activities(access_token: str, per_page: int = 30, use_cache: bool = True) -> list:
     """Get athlete activities with optional caching."""
-    cache_key = f"activities_{per_page}"
-
     if use_cache:
         cached = load_from_cache("activities", str(per_page))
         if cached:
@@ -192,6 +194,44 @@ def get_activities(access_token: str, per_page: int = 30, use_cache: bool = True
     return data
 
 
+def get_all_activities(access_token: str, use_cache: bool = True, progress_callback=None) -> list:
+    """Get all athlete activities with pagination."""
+    if use_cache:
+        cached = load_from_cache("activities", "all")
+        if cached:
+            return cached
+
+    all_activities = []
+    page = 1
+    per_page = 100  # Max allowed by Strava API
+
+    while True:
+        response = requests.get(
+            "https://www.strava.com/api/v3/athlete/activities",
+            headers={"Authorization": f"Bearer {access_token}"},
+            params={"per_page": per_page, "page": page}
+        )
+        data = response.json()
+
+        if not isinstance(data, list) or len(data) == 0:
+            break
+
+        all_activities.extend(data)
+
+        if progress_callback:
+            progress_callback(len(all_activities))
+
+        if len(data) < per_page:
+            break
+
+        page += 1
+
+    if all_activities:
+        save_to_cache(all_activities, "activities", "all")
+
+    return all_activities
+
+
 def get_athlete_zones(access_token: str) -> dict:
     """Get athlete's HR and power zones."""
     response = requests.get(
@@ -203,10 +243,18 @@ def get_athlete_zones(access_token: str) -> dict:
 
 def get_activity_streams(access_token: str, activity_id: int, keys: str = "heartrate,time", use_cache: bool = True) -> dict:
     """Get detailed streams for an activity with optional caching."""
+    requested_keys = set(keys.split(","))
+
     if use_cache:
         cached = load_from_cache("stream", str(activity_id))
         if cached:
-            return cached
+            # Check if cached data has all requested keys
+            cached_keys = set(cached.keys())
+            if requested_keys.issubset(cached_keys):
+                return cached
+            # Otherwise, refetch with all keys (merge requested + cached)
+            all_keys = requested_keys.union(cached_keys)
+            keys = ",".join(all_keys)
 
     response = requests.get(
         f"https://www.strava.com/api/v3/activities/{activity_id}/streams",
@@ -215,6 +263,12 @@ def get_activity_streams(access_token: str, activity_id: int, keys: str = "heart
     )
     if response.status_code == 200:
         data = response.json()
+        # Merge with existing cache if present
+        if use_cache:
+            cached = load_from_cache("stream", str(activity_id))
+            if cached:
+                cached.update(data)
+                data = cached
         save_to_cache(data, "stream", str(activity_id))
         return data
     return {}
@@ -360,6 +414,236 @@ def mps_to_pace_min_km(mps: float) -> float | None:
     return (1000 / mps) / 60
 
 
+def mps_to_pace_seconds_km(mps: float) -> float | None:
+    """Convert meters per second to pace (seconds per kilometer)."""
+    if mps <= 0:
+        return None
+    return 1000 / mps
+
+
+def get_pace_bin(pace_seconds_km: float, min_pace: float) -> int:
+    """
+    Get the pace bin for a given pace in seconds/km.
+    Bins are 10 seconds wide, starting from min_pace rounded down to nearest 10.
+
+    Args:
+        pace_seconds_km: Pace in seconds per km
+        min_pace: Minimum pace seen in the dataset (will be rounded down to nearest 10)
+
+    Returns:
+        The lower bound of the bin in seconds/km
+    """
+    bin_start = int(min_pace // 10) * 10
+    bin_index = int((pace_seconds_km - bin_start) // 10)
+    return bin_start + (bin_index * 10)
+
+
+def get_hr_zone_number(hr: int, zones: list) -> int:
+    """
+    Get the zone number (1-5) for a given heart rate.
+
+    Args:
+        hr: Heart rate value
+        zones: List of zone dicts with 'min' and 'max' keys
+
+    Returns:
+        Zone number (1-5)
+    """
+    for zone_idx, zone in enumerate(zones):
+        zone_min = zone.get("min", 0)
+        zone_max = zone.get("max", 999)
+        if zone_min <= hr < zone_max:
+            return zone_idx + 1
+    return 5  # Default to zone 5 if above all ranges
+
+
+def get_4_week_period_start(date: datetime) -> datetime:
+    """Get the start of a 4-week period for a given date."""
+    week_start = get_week_start(date)
+    # Group weeks into 4-week periods based on ISO week number
+    week_num = date.isocalendar()[1]
+    period_start_week = ((week_num - 1) // 4) * 4 + 1
+    year = date.year
+    # Find the Monday of the period start week
+    jan_1 = datetime(year, 1, 1)
+    days_to_first_monday = (7 - jan_1.weekday()) % 7
+    first_monday = jan_1 + pd.Timedelta(days=days_to_first_monday if jan_1.weekday() != 0 else 0)
+    period_start = first_monday + pd.Timedelta(weeks=period_start_week - 1)
+    return period_start
+
+
+def calculate_metres_in_window(distance_data: list, time_data: list, current_idx: int, window_seconds: int = 20) -> float:
+    """
+    Calculate metres travelled in the last N seconds.
+
+    Args:
+        distance_data: List of cumulative distance values (metres)
+        time_data: List of time values (seconds from start)
+        current_idx: Current index in the data
+        window_seconds: Window size in seconds (default 20)
+
+    Returns:
+        Metres travelled in the window
+    """
+    if current_idx < 1 or not distance_data or not time_data:
+        return 0.0
+
+    current_time = time_data[current_idx]
+    current_distance = distance_data[current_idx]
+    window_start_time = current_time - window_seconds
+
+    # Find the index closest to window_start_time
+    start_idx = current_idx
+    for i in range(current_idx - 1, -1, -1):
+        if time_data[i] <= window_start_time:
+            start_idx = i
+            break
+        start_idx = i
+
+    start_distance = distance_data[start_idx]
+    return current_distance - start_distance
+
+
+def calculate_metres_in_range(distance_data: list, time_data: list, current_idx: int,
+                               start_seconds_ago: int, end_seconds_ago: int) -> float:
+    """
+    Calculate metres travelled between two time offsets ago.
+
+    Args:
+        distance_data: List of cumulative distance values (metres)
+        time_data: List of time values (seconds from start)
+        current_idx: Current index in the data
+        start_seconds_ago: Start of window (e.g., 60 for "60 seconds ago")
+        end_seconds_ago: End of window (e.g., 30 for "30 seconds ago")
+
+    Returns:
+        Metres travelled in the window (between start_seconds_ago and end_seconds_ago)
+    """
+    if current_idx < 1 or not distance_data or not time_data:
+        return 0.0
+
+    current_time = time_data[current_idx]
+    range_start_time = current_time - start_seconds_ago
+    range_end_time = current_time - end_seconds_ago
+
+    # Find index closest to range_start_time
+    start_idx = 0
+    for i in range(current_idx - 1, -1, -1):
+        if time_data[i] <= range_start_time:
+            start_idx = i
+            break
+
+    # Find index closest to range_end_time
+    end_idx = current_idx
+    for i in range(current_idx - 1, -1, -1):
+        if time_data[i] <= range_end_time:
+            end_idx = i
+            break
+        end_idx = i
+
+    if end_idx <= start_idx:
+        return 0.0
+
+    return distance_data[end_idx] - distance_data[start_idx]
+
+
+def calculate_vertical_in_window(altitude_data: list, time_data: list, current_idx: int, window_seconds: int = 20) -> float:
+    """
+    Calculate vertical metres (elevation change) in the last N seconds.
+    Positive = climbing, negative = descending.
+
+    Args:
+        altitude_data: List of altitude values (metres)
+        time_data: List of time values (seconds from start)
+        current_idx: Current index in the data
+        window_seconds: Window size in seconds (default 20)
+
+    Returns:
+        Vertical metres in the window (can be negative)
+    """
+    if current_idx < 1 or not altitude_data or not time_data:
+        return 0.0
+
+    current_time = time_data[current_idx]
+    current_altitude = altitude_data[current_idx]
+    window_start_time = current_time - window_seconds
+
+    # Find the index closest to window_start_time
+    start_idx = current_idx
+    for i in range(current_idx - 1, -1, -1):
+        if time_data[i] <= window_start_time:
+            start_idx = i
+            break
+        start_idx = i
+
+    start_altitude = altitude_data[start_idx]
+    return current_altitude - start_altitude
+
+
+def calculate_distance_at_pace(velocity_data: list, distance_data: list, time_data: list,
+                                current_idx: int, pace_tolerance_sec_km: float = 5.0) -> float:
+    """
+    Calculate how far the runner has been at the current pace (within tolerance).
+    Looks backwards from current position until pace differs by more than tolerance.
+
+    Args:
+        velocity_data: List of velocity values (m/s)
+        distance_data: List of cumulative distance values (metres)
+        time_data: List of time values (seconds from start)
+        current_idx: Current index in the data
+        pace_tolerance_sec_km: How much pace can vary and still be "same pace" (default 5 sec/km)
+
+    Returns:
+        Distance in metres that runner has been at current pace
+    """
+    if current_idx < 1 or not velocity_data or not distance_data:
+        return 0.0
+
+    current_velocity = velocity_data[current_idx]
+    if current_velocity <= 0:
+        return 0.0
+
+    # Convert current velocity to pace (sec/km)
+    current_pace = 1000 / current_velocity
+
+    # Look backwards to find where pace changed
+    start_idx = current_idx
+    for i in range(current_idx - 1, -1, -1):
+        vel = velocity_data[i]
+        if vel <= 0:
+            break
+        pace = 1000 / vel
+        if abs(pace - current_pace) > pace_tolerance_sec_km:
+            break
+        start_idx = i
+
+    return distance_data[current_idx] - distance_data[start_idx]
+
+
+def calculate_cumulative_elevation_gain(altitude_data: list, current_idx: int) -> float:
+    """
+    Calculate cumulative elevation gain from start to current position.
+    Only counts positive elevation changes (climbing).
+
+    Args:
+        altitude_data: List of altitude values (metres)
+        current_idx: Current index in the data
+
+    Returns:
+        Total elevation gain in metres
+    """
+    if current_idx < 1 or not altitude_data:
+        return 0.0
+
+    total_gain = 0.0
+    for i in range(1, current_idx + 1):
+        diff = altitude_data[i] - altitude_data[i - 1]
+        if diff > 0:
+            total_gain += diff
+
+    return total_gain
+
+
 def format_pace_min_km(pace: float) -> str:
     """Format pace as M:SS/km."""
     if pace is None:
@@ -414,8 +698,6 @@ elif not st.session_state.access_token:
     auth_url = get_authorization_url(client_id)
     st.link_button("Connect with Strava", auth_url)
 
-    st.warning("Make sure your Strava app's **Authorization Callback Domain** is set to `localhost`")
-
 else:
     # We have a valid token - show data
     st.success("Connected to Strava!")
@@ -438,38 +720,106 @@ else:
     st.divider()
 
     # Fetch and display activities
-    st.subheader("Recent Activities")
+    st.subheader("Activities")
 
-    num_activities = st.slider("Number of activities to load", 10, 100, 30)
+    load_all = st.checkbox("Load all activities", value=False, help="Fetch entire activity history (may take a while)")
 
-    if st.button("Load Activities") or "activities" in st.session_state:
-        with st.spinner("Loading activities..."):
-            activities = get_activities(st.session_state.access_token, num_activities, use_cache)
-            st.session_state.activities = activities
+    if not load_all:
+        num_activities = st.slider("Number of activities to load", 10, 100, 30)
+    else:
+        num_activities = None
+
+    load_clicked = st.button("Load Activities")
+    if load_clicked:
+        # Reset prefetch flag when reloading activities
+        st.session_state.streams_prefetched = False
+        if "peak_speeds_data" in st.session_state:
+            del st.session_state.peak_speeds_data
+        if "activities" in st.session_state:
+            del st.session_state.activities
+
+    if load_clicked or "activities" in st.session_state:
+        if load_all:
+            status_text = st.empty()
+            def update_progress(count):
+                status_text.text(f"Loaded {count} activities...")
+
+            with st.spinner("Loading all activities..."):
+                activities = get_all_activities(st.session_state.access_token, use_cache, update_progress)
+                status_text.empty()
+                st.session_state.activities = activities
+        else:
+            with st.spinner("Loading activities..."):
+                activities = get_activities(st.session_state.access_token, num_activities, use_cache)
+                st.session_state.activities = activities
 
         if activities and isinstance(activities, list):
             # Parse dates for all activities
             for act in activities:
                 act["_parsed_date"] = datetime.fromisoformat(act["start_date_local"].replace("Z", ""))
 
+            # Prefetch speed data for all activities (for peak speed analysis)
+            if "streams_prefetched" not in st.session_state or not st.session_state.streams_prefetched:
+                with st.spinner("Prefetching activity stream data..."):
+                    progress_bar = st.progress(0)
+                    for idx, act in enumerate(activities):
+                        progress_bar.progress((idx + 1) / len(activities))
+                        get_activity_streams(
+                            st.session_state.access_token,
+                            act["id"],
+                            "velocity_smooth,time,heartrate",
+                            use_cache
+                        )
+                    progress_bar.empty()
+                    st.session_state.streams_prefetched = True
+
             # Get date range from activities
             all_dates = [act["_parsed_date"].date() for act in activities]
             min_date = min(all_dates)
             max_date = max(all_dates)
 
-            # Date range slider
-            date_range = st.slider(
-                "Date range",
-                min_value=min_date,
-                max_value=max_date,
-                value=(min_date, max_date),
-                format="YYYY-MM-DD"
-            )
+            # Get all activity types
+            all_types = sorted(set(act.get("sport_type", act.get("type", "Unknown")) for act in activities))
 
-            # Filter activities by date range
+            # Filters in columns
+            col_date_start, col_date_end, col_type, col_unit, col_reset = st.columns([1, 1, 1, 0.5, 0.5])
+
+            with col_date_start:
+                start_date = st.date_input(
+                    "From",
+                    value=min_date,
+                    key="date_start"
+                )
+
+            with col_date_end:
+                end_date = st.date_input(
+                    "To",
+                    value=max_date,
+                    key="date_end"
+                )
+
+            with col_type:
+                type_key = f"types_{len(activities)}"
+                selected_types = st.multiselect(
+                    "Activity type",
+                    options=all_types,
+                    default=all_types,
+                    key=type_key
+                )
+
+            with col_unit:
+                use_miles = st.toggle("Miles", value=True, key="unit_toggle")
+
+            with col_reset:
+                st.markdown("<br>", unsafe_allow_html=True)
+                if st.button("Reset filters"):
+                    st.rerun()
+
+            # Filter activities by date range and type
             filtered_activities = [
                 act for act in activities
-                if date_range[0] <= act["_parsed_date"].date() <= date_range[1]
+                if start_date <= act["_parsed_date"].date() <= end_date
+                and act.get("sport_type", act.get("type", "Unknown")) in selected_types
             ]
 
             # Store filtered activities for HR zone analysis
@@ -477,14 +827,19 @@ else:
 
             # Create a dataframe for display
             activity_data = []
+            dist_label = "Distance (mi)" if use_miles else "Distance (km)"
+            elev_label = "Elevation (ft)" if use_miles else "Elevation (m)"
+
             for act in filtered_activities:
+                dist = meters_to_miles(act.get("distance", 0)) if use_miles else act.get("distance", 0) / 1000
+                elev = meters_to_feet(act.get("total_elevation_gain", 0)) if use_miles else act.get("total_elevation_gain", 0)
                 activity_data.append({
                     "Date": act["_parsed_date"].strftime("%Y-%m-%d %H:%M"),
                     "Name": act.get("name", ""),
                     "Type": act.get("sport_type", act.get("type", "")),
-                    "Distance (mi)": round(meters_to_miles(act.get("distance", 0)), 2),
+                    dist_label: round(dist, 2),
                     "Duration": format_duration(act.get("moving_time", 0)),
-                    "Elevation (ft)": round(meters_to_feet(act.get("total_elevation_gain", 0)), 0),
+                    elev_label: round(elev, 0),
                     "Avg HR": act.get("average_heartrate", "N/A"),
                 })
 
@@ -496,14 +851,87 @@ else:
             st.subheader("Summary")
             col1, col2, col3, col4 = st.columns(4)
 
-            total_distance = sum(meters_to_miles(a.get("distance", 0)) for a in filtered_activities)
+            if use_miles:
+                total_distance = sum(meters_to_miles(a.get("distance", 0)) for a in filtered_activities)
+                total_elevation = sum(meters_to_feet(a.get("total_elevation_gain", 0)) for a in filtered_activities)
+                dist_unit = "mi"
+                elev_unit = "ft"
+            else:
+                total_distance = sum(a.get("distance", 0) / 1000 for a in filtered_activities)
+                total_elevation = sum(a.get("total_elevation_gain", 0) for a in filtered_activities)
+                dist_unit = "km"
+                elev_unit = "m"
+
             total_time = sum(a.get("moving_time", 0) for a in filtered_activities)
-            total_elevation = sum(meters_to_feet(a.get("total_elevation_gain", 0)) for a in filtered_activities)
 
             col1.metric("Total Activities", len(filtered_activities))
-            col2.metric("Total Distance", f"{total_distance:.1f} mi")
+            col2.metric("Total Distance", f"{total_distance:.1f} {dist_unit}")
             col3.metric("Total Time", format_duration(total_time))
-            col4.metric("Total Elevation", f"{total_elevation:,.0f} ft")
+            col4.metric("Total Elevation", f"{total_elevation:,.0f} {elev_unit}")
+
+            # Weekly Volume Chart
+            st.divider()
+            st.subheader("Weekly Volume")
+
+            # Aggregate by week
+            weekly_volume = {}
+            for act in filtered_activities:
+                week_start = get_week_start(act["_parsed_date"]).strftime("%Y-%m-%d")
+                if week_start not in weekly_volume:
+                    weekly_volume[week_start] = {"distance_m": 0, "time_hours": 0, "activities": 0}
+                weekly_volume[week_start]["distance_m"] += act.get("distance", 0)
+                weekly_volume[week_start]["time_hours"] += act.get("moving_time", 0) / 3600
+                weekly_volume[week_start]["activities"] += 1
+
+            if weekly_volume:
+                volume_df = pd.DataFrame.from_dict(weekly_volume, orient="index")
+                volume_df.index.name = "Week"
+                volume_df = volume_df.sort_index(ascending=True)
+
+                volume_metric = st.radio(
+                    "Show",
+                    ["Distance", "Time (hours)", "Activities"],
+                    horizontal=True,
+                    key="volume_metric"
+                )
+
+                # Prepare chart data based on selection
+                if volume_metric == "Distance":
+                    if use_miles:
+                        chart_data = (volume_df[["distance_m"]] * 0.000621371).copy()
+                        chart_label = "Distance (mi)"
+                    else:
+                        chart_data = (volume_df[["distance_m"]] / 1000).copy()
+                        chart_label = "Distance (km)"
+                    chart_data.columns = [chart_label]
+                elif volume_metric == "Time (hours)":
+                    chart_data = volume_df[["time_hours"]].copy()
+                    chart_label = "Time (hours)"
+                    chart_data.columns = [chart_label]
+                else:
+                    chart_data = volume_df[["activities"]].copy()
+                    chart_label = "Activities"
+                    chart_data.columns = [chart_label]
+
+                fig = go.Figure()
+                fig.add_trace(go.Scatter(
+                    x=chart_data.index.tolist(),
+                    y=chart_data[chart_label].tolist(),
+                    mode='lines+markers',
+                    name=chart_label,
+                    line=dict(color='#1f77b4', width=2),
+                    marker=dict(size=8),
+                    fill='tozeroy',
+                    fillcolor='rgba(31, 119, 180, 0.2)'
+                ))
+
+                fig.update_layout(
+                    xaxis_title="Week",
+                    yaxis_title=chart_label,
+                    hovermode="x unified"
+                )
+
+                st.plotly_chart(fig, use_container_width=True)
         else:
             st.error("Failed to load activities. The response may contain an error.")
             st.json(activities)

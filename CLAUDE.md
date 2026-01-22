@@ -28,7 +28,7 @@ This is a single-file Streamlit application (`app.py`) with the following struct
 **Data Layer**:
 - `get_athlete()`, `get_activities()`, `get_athlete_zones()`, `get_activity_streams()` - Strava API calls
 - Local JSON file caching in `cache/` directory to minimize API rate limiting
-- Cache files: `activities_{per_page}.json` for activity lists, `stream_{activity_id}.json` for HR data
+- Cache files: `activities_{per_page}.json` for activity lists, `stream_{activity_id}.json` for HR data, `hr_zones.json` for custom HR zone settings
 
 **Analytics**:
 - `calculate_time_in_zones()` - Analyzes heart rate data against zone boundaries
@@ -44,12 +44,21 @@ This is a single-file Streamlit application (`app.py`) with the following struct
 - **stravalib** - Strava API client (though direct requests are used for most calls)
 - **pandas** - Data manipulation for weekly aggregations
 - **requests** - HTTP calls to Strava API
+- **plotly** - Interactive charts with custom formatting
 
 ## Strava API Setup
 
 1. Create app at https://www.strava.com/settings/api
-2. Set Authorization Callback Domain to `localhost`
-3. Use Client ID and Client Secret in the application sidebar
+2. Set Authorization Callback Domain to `localhost` (or your hosting domain)
+3. Provide credentials via environment variables or sidebar input
+
+**Environment variables** (recommended for deployment):
+```bash
+export STRAVA_CLIENT_ID="your_client_id"
+export STRAVA_CLIENT_SECRET="your_client_secret"
+```
+
+If env vars are not set, the app falls back to sidebar input.
 
 Redirect URI is hardcoded to `http://localhost:8501`.
 
